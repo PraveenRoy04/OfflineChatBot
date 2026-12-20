@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Offline ChatBot</title>
+  <style>
+    :root { --bg:#f6f4ef; --card:#fff; --ink:#1d1d1f; --muted:#6b6b70; --me:#1f6feb; --line:#e3e0d8; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink);
+           display:flex; flex-direction:column; height:100vh; }
+    header { display:flex; gap:12px; align-items:center; padding:12px 20px; border-bottom:1px solid var(--line); background:var(--card); }
+    header h1 { font-size:18px; margin:0; flex:1; }
+    header select, header button { font:inherit; padding:6px 10px; border:1px solid var(--line); border-radius:8px; background:var(--card); }
+    #status { font-size:13px; color:var(--muted); }
+    #chat { flex:1; overflow-y:auto; padding:20px; display:flex; flex-direction:column; gap:12px; }
+    .msg { max-width:min(720px, 85%); padding:10px 14px; border-radius:12px; white-space:pre-wrap; word-wrap:break-word; }
+    .msg.user { align-self:flex-end; background:var(--me); color:#fff; }
+    .msg.assistant { align-self:flex-start; background:var(--card); border:1px solid var(--line); }
+    .msg.error { align-self:center; background:#fdecea; color:#8a1c1c; font-size:14px; }
+    form { display:flex; gap:8px; padding:12px 20px; border-top:1px solid var(--line); background:var(--card); }
+    textarea { flex:1; font:inherit; padding:10px; border:1px solid var(--line); border-radius:10px; resize:none; height:52px; }
+    form button { font:inherit; padding:0 20px; border:0; border-radius:10px; background:var(--me); color:#fff; cursor:pointer; }
+    form button:disabled { opacity:.5; cursor:default; }
+    .empty { margin:auto; text-align:center; color:var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Offline ChatBot</h1>
+    <span id="status">Connecting to Ollama…</span>
+    <select id="model" aria-label="Model"></select>
+    <button id="clear" type="button">New chat</button>
+  </header>
+
+  <main id="chat" aria-live="polite">
+    <p class="empty" id="empty">Runs fully on your computer with Ollama. Nothing you type leaves your machine.</p>
+  </main>
+
+  <form id="form">
+    <textarea id="input" placeholder="Message… (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
+    <button id="send" type="submit">Send</button>
+  </form>
+
+  <script>
+    // Change this if Ollama runs on another host or port.
+    const OLLAMA_URL = "http://localhost:11434";
+    const SYSTEM_PROMPT = "You are a helpful, concise assistant.";
+
+    const chatEl = document.getElementById("chat");
+    const inputEl = document.getElementById("input");
+    const sendEl = document.getElementById("send");
+    const modelEl = document.getElementById("model");
+    const statusEl = document.getElementById("status");
+
+    // Full conversation, sent with every request so the model remembers context.
+    let history = [];
+    let busy = false;
+
+    function addBubble(role, text) {
+      document.getElementById("empty")?.remove();
+      const div = document.createElement("div");
+      div.className = "msg " + role;
+      div.textContent = text;            // textContent, never innerHTML: model output is untrusted
+      chatEl.appendChild(div);
+      chatEl.scrollTop = chatEl.scrollHeight;
+      return div;
+    }
+
+    async function loadModels() {
+      try {
+        const res = await fetch(OLLAMA_URL + "/api/tags");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const { models } = await res.json();
+        if (!models.length) {
+          statusEl.textContent = "No models installed. Run: ollama pull mistral";
+          return;
+        }
+        modelEl.replaceChildren(...models.map(m => new Option(m.name, m.name)));
+        const preferred = models.find(m => m.name.startsWith("mistral"));
+        if (preferred) modelEl.value = preferred.name;
+        statusEl.textContent = "Connected";
+      } catch (err) {
+        statusEl.textContent = "Ollama not reachable";
+        addBubble("error", "Could not reach Ollama at " + OLLAMA_URL + ". Start it with `ollama serve` and reload this page.");
+      }
+    }
+
+    async function send(text) {
+      busy = true; sendEl.disabled = true;
+      history.push({ role: "user", content: text });
+      addBubble("user", text);
+      const bubble = addBubble("assistant", "…");
+      let reply = "";
+
+      try {
+        const res = await fetch(OLLAMA_URL + "/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: modelEl.value,
+            messages: [{ role: "system", content: SYSTEM_PROMPT }, ...history],
+            stream: true,
+          }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || "HTTP " + res.status);
+
+        // Ollama streams one JSON object per line.
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop();
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const chunk = JSON.parse(line);
+            if (chunk.error) throw new Error(chunk.error);
+            reply += chunk.message?.content ?? "";
+            bubble.textContent = reply;
+            chatEl.scrollTop = chatEl.scrollHeight;
+          }
+        }
+        history.push({ role: "assistant", content: reply });
+      } catch (err) {
+        bubble.remove();
+        history.pop();
+        addBubble("error", "Error: " + err.message);
+      } finally {
+        busy = false; sendEl.disabled = false; inputEl.focus();
+      }
+    }
+
+    document.getElementById("form").addEventListener("submit", e => {
+      e.preventDefault();
+      const text = inputEl.value.trim();
+      if (!text || busy || !modelEl.value) return;
+      inputEl.value = "";
+      send(text);
+    });
+
+    inputEl.addEventListener("keydown", e => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        document.getElementById("form").requestSubmit();
+      }
+    });
+
+    document.getElementById("clear").addEventListener("click", () => {
+      history = [];
+      chatEl.replaceChildren();
+      inputEl.focus();
+    });
+
+    loadModels();
+  </script>
+</body>
+</html>
